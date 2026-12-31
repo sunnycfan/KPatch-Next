@@ -176,6 +176,61 @@ static void add_bll(int16_t off, int16_t size)
     }
 }
 
+#define MTE_GRANULE 16
+
+static bool mte_tag_access_enabled(void)
+{
+    uint64_t pfr1, sctlr;
+    asm volatile("mrs %0, id_aa64pfr1_el1" : "=r"(pfr1));
+    if (((pfr1 >> 8) & 0xf) < 2) return false; // FEAT_MTE2: memory carries allocation tags
+    asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+    return sctlr & (1ull << 43); // SCTLR_EL1.ATA: EL1 may access allocation tags
+}
+
+// Allocation tag of the granule holding addr; only valid if mte_tag_access_enabled().
+static uint8_t mte_alloc_tag(uintptr_t addr)
+{
+    register uintptr_t x0 asm("x0") = addr;
+    asm volatile(".inst 0xd9600000" : "+r"(x0)); // ldg x0, [x0]
+    return (x0 >> 56) & 0xf;
+}
+
+/*
+ * suid, sgid and cap_ambient are found in the cred that setresuid, setresgid
+ * or prctl has just committed. It comes from cred_jar, so it is only
+ * sizeof(struct cred) long, unlike our CRED_MAX_SIZE scratch copies.
+ *
+ * Under hardware tag-based KASAN only the object's own granules carry the
+ * pointer tag; the rest of the slab slot is tagged invalid, and reading it is
+ * a tag-check fault, fatal with kasan.fault=panic. ksize() is not a safe bound
+ * there: it returns the slot size, and since Linux 6.2 it no longer retags the
+ * slot to make that size readable. Walk the allocation tags instead.
+ */
+static int live_cred_scan_len(const struct cred *cred)
+{
+    uintptr_t addr = (uintptr_t)cred;
+    int len = CRED_MAX_SIZE;
+
+    unsigned long (*slot_size)(const void *) = (typeof(slot_size))kallsyms_lookup_name("ksize");
+    if (slot_size) {
+        unsigned long size = slot_size(cred);
+        if (size && size < (unsigned long)len) len = (int)size;
+    }
+
+    // The match-all tag 0xff is never checked: KASAN_HW_TAGS is off.
+    if ((addr >> 56) == 0xff || !mte_tag_access_enabled()) return len;
+    // A pointer tag the memory does not carry is a KASAN_SW_TAGS tag, which
+    // only instrumented code checks.
+    uint8_t tag = (addr >> 56) & 0xf;
+    if (mte_alloc_tag(addr) != tag) return len;
+
+    int end = MTE_GRANULE;
+    while (end < len && mte_alloc_tag(addr + end) == tag)
+        end += MTE_GRANULE;
+    log_boot("    tagged cred: %x bytes\n", end);
+    return end;
+}
+
 int resolve_cred_offset()
 {
     log_boot("struct cred: \n");
@@ -203,7 +258,7 @@ int resolve_cred_offset()
     kernel_cap_t new_cap_e = { 0xff }, new_cap_i = { 0xf }, new_cap_p = { 0xfff };
     cap_capset(cred1, cred, &new_cap_e, &new_cap_i, &new_cap_p);
 
-    for (int i = 0; i < CRED_MAX_SIZE; i += sizeof(uint32_t)) {
+    for (int i = 0; i + (int)sizeof(kernel_cap_t) <= CRED_MAX_SIZE; i += sizeof(uint32_t)) {
         if (is_bl(i)) continue;
         kernel_cap_t cap = *(kernel_cap_t *)((uintptr_t)cred + i);
         kernel_cap_t cap1 = *(kernel_cap_t *)((uintptr_t)cred1 + i);
@@ -225,7 +280,7 @@ int resolve_cred_offset()
     }
 
     // cap_bset
-    for (int i = 0; i < CRED_MAX_SIZE; i += sizeof(uint32_t)) {
+    for (int i = 0; i + (int)sizeof(kernel_cap_t) <= CRED_MAX_SIZE; i += sizeof(uint32_t)) {
         if (is_bl(i)) continue;
         kernel_cap_t cap1 = *(kernel_cap_t *)((uintptr_t)cred1 + i);
         if (cap1.val == effective.val) {
@@ -318,7 +373,8 @@ int resolve_cred_offset()
     // suid
     raw_syscall3(__NR_setresuid, 0, 0, 2026);
     new_cred = *(struct cred **)((uintptr_t)task + task_struct_offset.cred_offset);
-    for (int i = 0; i < CRED_MAX_SIZE; i += sizeof(uint32_t)) {
+    int scan_len = live_cred_scan_len(new_cred);
+    for (int i = 0; i + (int)sizeof(uid_t) <= scan_len; i += sizeof(uint32_t)) {
         if (is_bl(i)) continue;
         uid_t *uidp = (uid_t *)((uintptr_t)new_cred + i);
         if (*uidp == 2026) {
@@ -333,7 +389,8 @@ int resolve_cred_offset()
     // sgid
     raw_syscall3(__NR_setresgid, 0, 0, 2026);
     new_cred = *(struct cred **)((uintptr_t)task + task_struct_offset.cred_offset);
-    for (int i = 0; i < CRED_MAX_SIZE; i += sizeof(uint32_t)) {
+    scan_len = live_cred_scan_len(new_cred);
+    for (int i = 0; i + (int)sizeof(gid_t) <= scan_len; i += sizeof(uint32_t)) {
         if (is_bl(i)) continue;
         gid_t *uidp = (gid_t *)((uintptr_t)new_cred + i);
         if (*uidp == 2026) {
@@ -353,7 +410,8 @@ int resolve_cred_offset()
     *(unsigned *)((uintptr_t)new_cred + cred_offset.securebits_offset) = 0;
     cap_task_prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, 0xf, 0, 0);
     new_cred = *(struct cred **)((uintptr_t)task + task_struct_offset.cred_offset);
-    for (int i = 0; i < CRED_MAX_SIZE; i += sizeof(uint32_t)) {
+    scan_len = live_cred_scan_len(new_cred);
+    for (int i = 0; i + (int)sizeof(kernel_cap_t) <= scan_len; i += sizeof(uint32_t)) {
         if (is_bl(i)) continue;
         kernel_cap_t cap = *(kernel_cap_t *)((uintptr_t)cred + i);
         kernel_cap_t new_cap = *(kernel_cap_t *)((uintptr_t)new_cred + i);
@@ -401,7 +459,8 @@ int resolve_task_offset()
     int cred_offset_idx = 0;
     init_cred = get_task_cred(init_task); // todo: get_task_cred not export
     log_boot("    init_cred addr: %llx\n", init_cred);
-    for (uintptr_t i = (uintptr_t)init_task; i < (uintptr_t)init_task + TASK_STRUCT_MAX_SIZE; i += sizeof(uint32_t)) {
+    for (uintptr_t i = (uintptr_t)init_task; i + sizeof(uintptr_t) <= (uintptr_t)init_task + TASK_STRUCT_MAX_SIZE;
+         i += sizeof(uint32_t)) {
         uintptr_t val = *(uintptr_t *)i;
         if (val == (uintptr_t)init_cred) {
             cred_offset[cred_offset_idx++] = i - (uintptr_t)init_task;
@@ -443,7 +502,8 @@ int resolve_task_offset()
     // active_mm
     init_mm = (struct mm_struct *)kallsyms_lookup_name("init_mm");
     if (init_mm) {
-        for (uintptr_t i = (uintptr_t)task; i < (uintptr_t)task + TASK_STRUCT_MAX_SIZE; i += sizeof(uint32_t)) {
+        for (uintptr_t i = (uintptr_t)task; i + sizeof(uintptr_t) <= (uintptr_t)task + TASK_STRUCT_MAX_SIZE;
+             i += sizeof(uint32_t)) {
             uintptr_t active_mm = *(uintptr_t *)i;
             if (active_mm == (uintptr_t)init_mm) {
                 task_struct_offset.active_mm_offset = i - (uintptr_t)task;
@@ -536,6 +596,40 @@ int resolve_current()
         }
     }
 
+    /* Newer GKI kernels may compile set_task_stack_end_magic() to an empty
+     * function when the scheduler stack-end check is disabled.  In that case
+     * the init stack contains no STACK_END_MAGIC even though its layout is
+     * otherwise unchanged.  The init_thread_union symbol is the exact base of
+     * the boot task's stack, so use it to select the smallest candidate that
+     * contains the current SP.  For a downward-growing arm64 stack this is the
+     * real THREAD_SIZE: a smaller candidate aligns SP above the stack base.
+     *
+     * Only take this path when sp_el0 identified current as task_struct.  If
+     * sp_el0 is thread_info, an absent magic also means we cannot safely infer
+     * the end_of_stack offset used by old !THREAD_INFO_IN_TASK kernels. */
+    if (!thread_size && init_thread_union_addr && sp_el0_is_current) {
+        for (int i = 0; i < sizeof(thread_shift_cand) / sizeof(thread_shift_cand[0]); i++) {
+            int tsz = 1 << thread_shift_cand[i];
+            uint64_t sp_low = sp & ~(tsz - 1);
+            if (sp_low != init_thread_union_addr) continue;
+
+            thread_size = tsz;
+            stack_end_offset = 0;
+            thread_info_in_task = 1;
+            log_boot("    stack size inferred from init_thread_union: %x\n", thread_size);
+            break;
+        }
+    }
+
+    /* Keep the historical arm64 default as a last-resort compatibility path
+     * for kernels that hide init_thread_union from kallsyms. */
+    if (!thread_size) {
+        thread_size = 0x4000;
+        stack_end_offset = 0;
+        thread_info_in_task = 1;
+        log_boot("    stack size fallback to arm64 default: %x\n", thread_size);
+    }
+
     log_boot("    thread_size: %x\n", thread_size);
     log_boot("    stack_end_offset: %x\n", stack_end_offset);
     log_boot("    thread_info_in_task: %x\n", thread_info_in_task);
@@ -573,7 +667,8 @@ int resolve_current()
 
     // stack,
     uint64_t stack_base = (sp & ~(thread_size - 1));
-    for (uintptr_t i = (uintptr_t)init_task; i < (uintptr_t)init_task + TASK_STRUCT_MAX_SIZE; i += sizeof(uint32_t)) {
+    for (uintptr_t i = (uintptr_t)init_task;
+         i + sizeof(uintptr_t) <= (uintptr_t)init_task + TASK_STRUCT_MAX_SIZE; i += sizeof(uint32_t)) {
         uintptr_t val = *(uintptr_t *)i;
         if (stack_base == val) {
             stack_in_task_offset = i - (uintptr_t)init_task;

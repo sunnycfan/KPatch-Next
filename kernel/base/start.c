@@ -4,6 +4,7 @@
  */
 
 #include <common.h>
+#include <kp_compat.h>
 #include <pgtable.h>
 #include <ktypes.h>
 #include <kallsyms.h>
@@ -314,18 +315,31 @@ static void prot_myself()
     }
 }
 
+// Restore the map anchor area (a sacrificed kernel function) to its
+// original bytes. Idempotent. Always runs inside start(), before
+// sched_init: the anchor functions (tcp_init_sock & friends) must be
+// restored before any of them can be called again, and the tail return
+// below never executes the anchor bytes after this.
+static int map_restored = 0;
 static void restore_map()
 {
+    if (map_restored) return;
+    map_restored = 1;
+
     uint64_t start = kernel_va + start_preset.map_offset;
     uint64_t end = start + start_preset.map_backup_len;
     log_boot("Restore: %llx, %llx\n", start, end);
 
-    for (uint64_t i = start; i < align_ceil(end, page_size); i += page_size) {
+    /* The anchor need not be page-aligned. Never write into the next page
+     * before making that page writable; GKI 6.18 maps text read-only. */
+    for (uint64_t i = align_floor(start, page_size); i < end; i += page_size) {
         uint64_t *pte = pgtable_entry_kernel(i);
         uint64_t orig = *pte;
         *pte = (orig | PTE_DBM) & ~PTE_RDONLY;
         flush_tlb_kernel_page(i);
-        for (uint64_t j = i; j >= start && j < end && j < i + page_size; j += 8) {
+        uint64_t copy_start = kp_restore_copy_start(i, start);
+        uint64_t copy_end = kp_restore_copy_end(i + page_size, end);
+        for (uint64_t j = copy_start; j < copy_end; j += 8) {
             *(uint64_t *)j = *(uint64_t *)(start_preset.map_backup + (j - start));
         }
         *pte = orig;
@@ -468,5 +482,35 @@ int __attribute__((section(".start.text"))) __noinline start(uint64_t kimage_vof
     predata_init();
     symbol_init();
     rc = patch();
+    /*
+     * Old kernels keep the normal return: the restored map anchor bytes at
+     * _paging_init's epilogue offset are harmless on < 5.4 devices.
+     *
+     * >= 5.4 kernels take the direct tail return, which bypasses
+     * _paging_init's epilogue (it lives in the restored map anchor and may
+     * land mid-function/execute native bytes after restore_map()). Restore
+     * _paging_init's callee-saved registers from its frame: [our x29] = its
+     * x29 (P); its saved x19-x28 at P+16..P+88; the caller's frame pointer
+     * at [P]; the kernel's return address at P+8; the caller's sp at
+     * P+0x290 (frame 0x2a0 with x29 = sp + 0x10 — verified in the build
+     * disassembly). x29 must be restored from [P], exactly like
+     * _paging_init's own epilogue (ldp x29, x30, [sp, #16]).
+     */
+    if (kver >= VERSION(5, 4, 0)) {
+        __asm__ volatile(
+            "ldr x10, [x29]\n"
+            "ldp x19, x20, [x10, #16]\n"
+            "ldp x21, x22, [x10, #32]\n"
+            "ldp x23, x24, [x10, #48]\n"
+            "ldp x25, x26, [x10, #64]\n"
+            "ldp x27, x28, [x10, #80]\n"
+            "ldr x29, [x10]\n"
+            "ldr x30, [x10, #8]\n"
+            "add sp, x10, #0x290\n"
+            "ret\n"
+            : : : "x10", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26",
+                  "x27", "x28", "x29", "x30", "memory");
+        __builtin_unreachable();
+    }
     return rc;
 }

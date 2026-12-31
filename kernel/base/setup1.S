@@ -98,20 +98,28 @@ start_prepare:
     bl memcpy8
 
     // memcpy(&start_preset.patch_config, &setup_preset.patch_config, sizeof(header.patch_config));
-    add x0, x11, #start_patch_config_offset;
+    mov x3, #start_patch_config_offset
+    add x0, x11, x3
     add x1, x10, #setup_patch_config_offset
     mov x2, #PATCH_CONFIG_LEN
     bl memcpy8
 
     // backup map area
-    // memcpy(start_preset.map_backup, kernel_pa + setup_preset.map_offset, (uint64_t)_map_end - (uint64_t)_map_start)
+    // memcpy(start_preset.map_backup, kernel_pa + setup_preset.map_offset, backup_len)
+    // backup_len = max(map section size, setup_preset.map_max_size): restore_map
+    // must rebuild every byte kptools NOP-synced (map_max_size) as well as the
+    // map section copy itself.
     adrp x13, _map_end
     add x13, x13, :lo12:_map_end
     adrp x14, _map_start
     add x14, x14, :lo12:_map_start
     sub x2, x13, x14
-
-    // start_preset.map_backup_len = (uint64_t)_map_end - (uint64_t)_map_start
+    ldr x3, [x10, #setup_map_max_size_offset]
+    cmp x2, x3
+    b.hs 91f
+    mov x2, x3
+91:
+    // start_preset.map_backup_len = backup_len
     str x2, [x11, #start_map_backup_len_offset]
     add x0, x11, #start_map_backup_offset
     add x1, x19, x20
@@ -161,6 +169,10 @@ map_prepare:
 
     // map_data.kernel_pa = kernel_pa;
     str x19, [x9, #map_kernel_pa_offset]
+
+    // map_data.kernel_version = setup_preset.kernel_version
+    ldr w11, [x10, #setup_kernel_version_offset]
+    str w11, [x9, #map_kernel_version_offset]
 
     // map_data.map_offset = setup_preset.map_offset;
     ldr x11, [x10, #setup_map_offset_offset]
@@ -220,8 +232,12 @@ map_prepare:
     // if ((map_data.paging_init_backup & 0xFFFFFD1F) == 0xD503211F)
     cmp w0, w1
     b.ne .backup
-    // map_data.paging_init_backup = NOP
-    mov w12, w3
+    // map_data.paging_init_backup = BTI c
+    // The PAC instruction was also paging_init's BTI landing pad, and
+    // _paging_init calls paging_init through a register. BTI c keeps a landing
+    // pad and is a hint, so it executes as NOP where BTI is not enabled.
+    mov w12, #0x245F
+    movk w12, #0xD503, lsl#16
     // uint32_t *p = (uint32_t *)paging_init_pa + 1;
     add x11, x13, #4
 .cmp_auti:

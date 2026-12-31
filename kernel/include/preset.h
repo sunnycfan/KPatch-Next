@@ -16,7 +16,7 @@
 #define HDR_BACKUP_SIZE 0x8
 #define SETUP_PRESERVE_LEN 0x40
 #define COMPILE_TIME_LEN 0x18
-#define MAP_MAX_SIZE 0xa00
+#define MAP_MAX_SIZE 0x1000
 #define HOOK_ALLOC_SIZE (1 << 20)
 #define MEMORY_ROX_SIZE (4 << 20)
 #define MEMORY_RW_SIZE (2 << 20)
@@ -24,8 +24,14 @@
 
 #define CONFIG_DEBUG (1 << 0)
 
-#define MAP_SYMBOL_NUM (5)
+#define MAP_SYMBOL_NUM (7)
 #define MAP_SYMBOL_SIZE (MAP_SYMBOL_NUM * 8)
+
+/* memblock call-style markers stored in map_symbol, see kp_compat.h */
+#define MAP_SYMBOL_MEMBLOCK_RESERVE_LEGACY 0
+#define MAP_SYMBOL_MEMBLOCK_RESERVE_FOUR_ARG 1
+#define MAP_SYMBOL_MEMBLOCK_FREE_LEGACY 0
+#define MAP_SYMBOL_MEMBLOCK_FREE_PHYS 1
 
 #define PATCH_CONFIG_LEN (512)
 
@@ -86,6 +92,8 @@ struct map_symbol
             uint64_t memblock_phys_alloc_relo;
             uint64_t memblock_virt_alloc_relo;
             uint64_t memblock_mark_nomap_relo;
+            uint64_t memblock_reserve_kind;
+            uint64_t memblock_free_kind;
         };
         char _cap[MAP_SYMBOL_SIZE];
     };
