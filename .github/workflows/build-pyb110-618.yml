@@ -1,0 +1,465 @@
+name: Build PYB110 6.18.21 r618
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-pyb110-618
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: pyb110-6.18.21-r1
+  RELEASE_BRANCH: pyb110-6.18.21-r1
+  BASE_KPN_URL: https://github.com/sunnycfan/KPatch-Next/releases/download/build-141/kpn.zip
+  BASE_KPN_SHA256: 5ab7baab6035880ada81601a3ee87d3d9feb9ea11bd348096bfe6294f0ee5eac
+  TC_URL: https://armkeil.blob.core.windows.net/developer/Files/downloads/gnu/12.2.rel1/binrel/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz
+  TC_SHA256: 62d66e0ad7bd7f2a183d236ee301a5c73c737c886c7944aa4f39415aab528daf
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      TARGET_COMPILE: ${{ github.workspace }}/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf/bin/aarch64-none-elf-
+      OBJDUMP: ${{ github.workspace }}/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf/bin/aarch64-none-elf-objdump
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Guard branch and revision
+        run: |
+          set -euo pipefail
+          test "${GITHUB_REF}" = "refs/heads/${RELEASE_BRANCH}"
+          grep -qx '#define REVISION 618' revision
+          grep -qx '#define MAJOR 0' version
+          grep -qx '#define MINOR 13' version
+          grep -qx '#define PATCH 5' version
+
+      - name: Install ARM GNU toolchain 12.2.rel1 (SHA256 pinned)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o tc.tar.xz "${TC_URL}"
+          echo "${TC_SHA256}  tc.tar.xz" | sha256sum -c -
+          tar -Jxf tc.tar.xz
+          test -x "${TARGET_COMPILE}gcc"
+
+      - name: Build kpimg and kpimg.elf
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cd kernel
+          make hdr
+          make -j"$(nproc)"
+          cp kpimg ../dist/kpimg-linux
+          cp kpimg.elf ../dist/kpimg.elf
+
+      - name: Host tests and kpimg frame/disassembly invariants
+        run: |
+          set -euo pipefail
+          bash tests/run_tests.sh
+
+      - name: Build kptools-linux
+        run: |
+          set -euo pipefail
+          rm -rf tools/build
+          mkdir -p tools/build/linux
+          cd tools/build/linux
+          cmake -DCMAKE_BUILD_TYPE=Release ../..
+          cmake --build . -j"$(nproc)"
+          cp kptools "${GITHUB_WORKSPACE}/dist/kptools-linux"
+
+      - name: Setup Android NDK r26b
+        id: setup-ndk
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
+        with:
+          ndk-version: r26b
+          add-to-path: true
+
+      - name: Build kptools-android and kpatch-android (NDK r26b)
+        run: |
+          set -euo pipefail
+          NDK="${{ steps.setup-ndk.outputs.ndk-path }}"
+          test -f "${NDK}/build/cmake/android.toolchain.cmake"
+          mkdir -p tools/build/android
+          cd tools/build/android
+          cmake \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK}/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DANDROID_PLATFORM=android-33 \
+            -DANDROID_ABI=arm64-v8a ../..
+          cmake --build . -j"$(nproc)"
+          cp kptools "${GITHUB_WORKSPACE}/dist/kptools-android"
+          cd "${GITHUB_WORKSPACE}"
+          mkdir -p user/build/android
+          cd user/build/android
+          cmake \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK}/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DANDROID_PLATFORM=android-33 \
+            -DANDROID_ABI=arm64-v8a ../..
+          cmake --build . -j"$(nproc)"
+          cp kpatch "${GITHUB_WORKSPACE}/dist/kpatch-android"
+
+      - name: Download and verify build-141 kpn.zip base
+        run: |
+          set -euo pipefail
+          curl -fsSL -o kpn-base.zip "${BASE_KPN_URL}"
+          echo "${BASE_KPN_SHA256}  kpn-base.zip" | sha256sum -c -
+
+      - name: Assemble kpn.zip (replace bins and module.prop)
+        run: |
+          set -euo pipefail
+          rm -rf work-kpn
+          mkdir work-kpn
+          cd work-kpn
+          unzip -q ../kpn-base.zip
+
+          replace_bin() {
+            local dst="bin/$1" src="../dist/$2" mode
+            test -f "$dst"
+            mode="$(stat -c '%a' "$dst")"
+            cp "$src" "$dst"
+            chmod "$mode" "$dst"
+          }
+          replace_bin kptools kptools-android
+          replace_bin kpimg kpimg-linux
+          replace_bin kpatch kpatch-android
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("module.prop")
+          out = []
+          seen = {"version": False, "versionCode": False, "description": False}
+          for line in p.read_text(encoding="utf-8").splitlines():
+              if line.startswith("updateJson="):
+                  continue
+              key = line.split("=", 1)[0]
+              if key in seen:
+                  seen[key] = True
+                  if key == "version":
+                      out.append("version=v0.0.1-pyb110.618")
+                  elif key == "versionCode":
+                      out.append("versionCode=618")
+                  else:
+                      out.append(
+                          "description=PYB110 / Linux 6.18.21 derived KPatch-Next build "
+                          "(KPatch-Next 0.13.5 rev 618 with 6.18 compatibility backport). "
+                          "Untested on real device; validated only by host tests, kpimg checks and kernel Image patch smoke."
+                      )
+                  continue
+              out.append(line)
+          assert all(seen.values()), seen
+          assert not any(l.startswith("updateJson=") for l in out)
+          p.write_text("\n".join(out) + "\n", encoding="utf-8")
+          PY
+
+          grep -qx 'id=KPatch-Next' module.prop
+          grep -qx 'name=KPatch-Next' module.prop
+          grep -qx 'version=v0.0.1-pyb110.618' module.prop
+          grep -qx 'versionCode=618' module.prop
+          grep -q '^description=.*PYB110.*6\.18\.21.*Untested on real device' module.prop
+          ! grep -q '^updateJson=' module.prop
+
+          find . -type f -printf '%P\n' | LC_ALL=C sort > ../kpn-files.txt
+          zip -X "$GITHUB_WORKSPACE/dist/kpn.zip" -@ < ../kpn-files.txt
+          cd "${GITHUB_WORKSPACE}"
+          unzip -t dist/kpn.zip >/dev/null
+
+      - name: Verify assembled kpn.zip against base
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import zipfile
+
+          base = zipfile.ZipFile("kpn-base.zip")
+          new = zipfile.ZipFile("dist/kpn.zip")
+          base_names = sorted(base.namelist())
+          new_names = sorted(new.namelist())
+          assert new_names == base_names, (set(new_names) ^ set(base_names))
+          changed = {
+              "bin/kptools": "dist/kptools-android",
+              "bin/kpimg": "dist/kpimg-linux",
+              "bin/kpatch": "dist/kpatch-android",
+          }
+          for info in base.infolist():
+              n = info.filename
+              if n.endswith("/"):
+                  continue
+              ninfo = new.getinfo(n)
+              assert (info.external_attr >> 16) == (ninfo.external_attr >> 16), f"mode changed: {n}"
+              if n in changed:
+                  assert new.read(n) == pathlib.Path(changed[n]).read_bytes(), f"bin mismatch: {n}"
+              elif n == "module.prop":
+                  prop = new.read(n).decode("utf-8")
+                  assert "version=v0.0.1-pyb110.618\n" in prop
+                  assert "versionCode=618\n" in prop
+                  assert "updateJson=" not in prop
+                  assert "PYB110" in prop and "6.18.21" in prop
+                  assert "Untested on real device" in prop
+              else:
+                  assert new.read(n) == base.read(n), f"unexpected change: {n}"
+          print("kpn.zip verification passed:", len(new_names), "entries")
+          PY
+
+      - name: Generate build-info.txt and SHA256SUMS
+        run: |
+          set -euo pipefail
+          cat > dist/build-info.txt <<EOF
+          project: KPatch-Next PYB110 6.18.21 derived build
+          branch: ${RELEASE_BRANCH}
+          commit: ${GITHUB_SHA}
+          version: 0.13.5-618 (revision 618)
+          workflow: ${GITHUB_WORKFLOW}
+          run_id: ${GITHUB_RUN_ID}
+          run_attempt: ${GITHUB_RUN_ATTEMPT}
+          run_url: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          source: sunnycfan/KPatch-Next 0.13.5-2 (0fe6d142266b80e5aa445a7ea1534f88a8f33a35) + 6.18 compatibility backport on ${RELEASE_BRANCH}
+          kpn_base: sunnycfan/KPatch-Next build-141 kpn.zip sha256=${BASE_KPN_SHA256}
+          kpn_changes: bin/kptools, bin/kpimg, bin/kpatch replaced; module.prop version=v0.0.1-pyb110.618, versionCode=618, updateJson removed; all other files byte-identical to base
+          toolchain: arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf (tar.xz sha256=${TC_SHA256})
+          android_ndk: r26b (ANDROID_PLATFORM=android-33, ANDROID_ABI=arm64-v8a)
+          host_tests: tests/run_tests.sh (C unit tests, source invariants, kpimg frame/disassembly invariants)
+          risk: UNTESTED ON REAL DEVICE. This build has not been booted. It was validated only by host tests, kpimg frame/disassembly checks and a read-only kernel Image patch smoke test on 6.18.21. It may brick or destabilize a device; do not treat as device-verified.
+          EOF
+          cd dist
+          sha256sum kptools-linux kpimg-linux kpimg.elf kptools-android kpatch-android kpn.zip build-info.txt > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pyb110-618-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Guard branch and remote target
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "${GITHUB_REF}" = "refs/heads/${RELEASE_BRANCH}"
+          branch_sha="$(gh api "repos/${GITHUB_REPOSITORY}/branches/${RELEASE_BRANCH}" --jq .commit.sha)"
+          test "${branch_sha}" = "${GITHUB_SHA}"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "ERROR: tag ${RELEASE_TAG} already exists; refusing to overwrite" >&2
+            exit 1
+          fi
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "ERROR: release ${RELEASE_TAG} already exists; refusing to overwrite" >&2
+            exit 1
+          fi
+
+      - name: Download dist artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pyb110-618-dist
+          path: dist
+
+      - name: Verify local SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS
+
+      - name: Create draft release, verify assets by ID, then publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          REPO="${GITHUB_REPOSITORY}"
+          COMMIT="${GITHUB_SHA}"
+          REL_ID=""
+          CREATED=0
+
+          cleanup_fail() {
+            rc=$?
+            echo "ERROR: release flow failed (rc=${rc}); cleaning up unpublished draft if created" >&2
+            if [ "${CREATED}" = "1" ] && [ -n "${REL_ID}" ]; then
+              draft="$(gh api "repos/${REPO}/releases/${REL_ID}" --jq .draft 2>/dev/null || echo "")"
+              if [ "${draft}" = "true" ]; then
+                gh api -X DELETE "repos/${REPO}/releases/${REL_ID}" >/dev/null 2>&1 || true
+                echo "Deleted unpublished draft release ${REL_ID}" >&2
+              fi
+              ref_sha="$(gh api "repos/${REPO}/git/ref/tags/${RELEASE_TAG}" --jq .object.sha 2>/dev/null || true)"
+              if [ "${ref_sha}" = "${COMMIT}" ]; then
+                gh api -X DELETE "repos/${REPO}/git/refs/tags/${RELEASE_TAG}" >/dev/null 2>&1 || true
+                echo "Deleted tag ${RELEASE_TAG} created by this run" >&2
+              fi
+            fi
+            exit 1
+          }
+          trap cleanup_fail ERR
+
+          if gh api "repos/${REPO}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "ERROR: tag ${RELEASE_TAG} already exists" >&2
+            exit 1
+          fi
+          if gh api "repos/${REPO}/releases/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "ERROR: release ${RELEASE_TAG} already exists" >&2
+            exit 1
+          fi
+
+          NOTES="${RUNNER_TEMP}/release-notes.md"
+          cat > "${NOTES}" <<EOF
+          PYB110 / Linux 6.18.21 derived KPatch-Next build (KPatch-Next 0.13.5 revision 618 with 6.18 compatibility backport).
+
+          WARNING: This build is UNTESTED on a real device and has not been booted. Validation is limited to host tests, kpimg frame/disassembly invariants and a read-only kernel Image patch smoke test on 6.18.21. Flashing or using it may brick or destabilize the device.
+
+          - Branch: ${RELEASE_BRANCH}
+          - Commit: ${COMMIT}
+          - Workflow run: ${GITHUB_SERVER_URL}/${REPO}/actions/runs/${GITHUB_RUN_ID}
+          - kpn.zip base: KPatch-Next build-141 kpn.zip (sha256 ${BASE_KPN_SHA256})
+          - kpn.zip changes: bin/kptools, bin/kpimg, bin/kpatch and module.prop (version v0.0.1-pyb110.618, versionCode 618, updateJson removed); all other files unchanged.
+          - Risks: untested on real device; possible boot failure or instability; provided for evaluation only.
+          EOF
+
+          gh api -X POST "repos/${REPO}/releases" \
+            -f tag_name="${RELEASE_TAG}" \
+            -f target_commitish="${COMMIT}" \
+            -f name="${RELEASE_TAG}" \
+            -f body="$(cat "${NOTES}")" \
+            -F draft=true \
+            -F prerelease=true > "${RUNNER_TEMP}/release-draft.json"
+          REL_ID="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["id"])' "${RUNNER_TEMP}/release-draft.json")"
+          CREATED=1
+          echo "Created draft release ${REL_ID} for tag ${RELEASE_TAG} at ${COMMIT}"
+
+          for f in kptools-linux kpimg-linux kpimg.elf kptools-android kpatch-android kpn.zip SHA256SUMS build-info.txt; do
+            gh release upload "${RELEASE_TAG}" "dist/${f}" --repo "${REPO}"
+          done
+
+          gh api "repos/${REPO}/releases/${REL_ID}" > "${RUNNER_TEMP}/release-readback.json"
+          python3 - "${RUNNER_TEMP}/release-readback.json" dist "${RELEASE_TAG}" "${COMMIT}" <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
+
+          rel = json.load(open(sys.argv[1]))
+          dist = pathlib.Path(sys.argv[2])
+          tag, commit = sys.argv[3], sys.argv[4]
+          expected = {
+              "kptools-linux", "kpimg-linux", "kpimg.elf", "kptools-android",
+              "kpatch-android", "kpn.zip", "SHA256SUMS", "build-info.txt",
+          }
+          assert rel["tag_name"] == tag, rel["tag_name"]
+          assert rel["draft"] is True
+          assert rel["prerelease"] is True
+          assert rel["target_commitish"] == commit, rel["target_commitish"]
+          assets = rel["assets"]
+          names = {a["name"] for a in assets}
+          assert names == expected, names ^ expected
+          assert len(assets) == len(expected), len(assets)
+          for a in assets:
+              local = dist / a["name"]
+              data = local.read_bytes()
+              sha = hashlib.sha256(data).hexdigest()
+              assert a["size"] == len(data), (a["name"], a["size"], len(data))
+              digest = a.get("digest")
+              assert digest == f"sha256:{sha}", (a["name"], digest, sha)
+              print(f"draft asset id={a['id']} name={a['name']} size={a['size']} digest={digest}")
+          PY
+
+          # Download every draft asset by asset ID and recompute SHA256.
+          gh api "repos/${REPO}/releases/${REL_ID}" > "${RUNNER_TEMP}/release-readback.json"
+          python3 - "${RUNNER_TEMP}/release-readback.json" > "${RUNNER_TEMP}/assets.tsv" <<'PY'
+          import json
+          import sys
+          rel = json.load(open(sys.argv[1]))
+          for a in sorted(rel["assets"], key=lambda x: x["name"]):
+              print(f"{a['id']}\t{a['name']}\t{a['size']}\t{a['digest']}")
+          PY
+          rm -rf "${RUNNER_TEMP}/verify-draft"
+          mkdir -p "${RUNNER_TEMP}/verify-draft"
+          while IFS=$'\t' read -r id name size digest; do
+            out="${RUNNER_TEMP}/verify-draft/${name}"
+            curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/octet-stream" \
+              "https://api.github.com/repos/${REPO}/releases/assets/${id}" \
+              -o "${out}"
+            actual_size="$(stat -c '%s' "${out}")"
+            actual_sha="$(sha256sum "${out}" | awk '{print $1}')"
+            local_sha="$(sha256sum "dist/${name}" | awk '{print $1}')"
+            test "${actual_size}" = "${size}"
+            test "${actual_size}" = "$(stat -c '%s' "dist/${name}")"
+            test "${actual_sha}" = "${local_sha}"
+            test "${digest}" = "sha256:${actual_sha}"
+            echo "draft download ok: id=${id} name=${name} size=${actual_size} sha256=${actual_sha}"
+          done < "${RUNNER_TEMP}/assets.tsv"
+
+          # All assets verified; publish prerelease.
+          gh api -X PATCH "repos/${REPO}/releases/${REL_ID}" \
+            -F draft=false \
+            -F prerelease=true \
+            -f body="$(cat "${NOTES}")" > "${RUNNER_TEMP}/release-published.json"
+          python3 - "${RUNNER_TEMP}/release-published.json" <<'PY'
+          import json
+          import sys
+          rel = json.load(open(sys.argv[1]))
+          assert rel["id"] and rel["draft"] is False and rel["prerelease"] is True
+          print(f"published release id={rel['id']} url={rel['html_url']} prerelease={rel['prerelease']}")
+          PY
+
+          # Public readback: tag target, asset list, unauthenticated downloads.
+          ref_sha="$(gh api "repos/${REPO}/git/ref/tags/${RELEASE_TAG}" --jq .object.sha)"
+          test "${ref_sha}" = "${COMMIT}"
+          gh api "repos/${REPO}/releases/tags/${RELEASE_TAG}" > "${RUNNER_TEMP}/release-public.json"
+          python3 - "${RUNNER_TEMP}/release-public.json" > "${RUNNER_TEMP}/public-assets.tsv" <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
+          rel = json.load(open(sys.argv[1]))
+          dist = pathlib.Path("dist")
+          assert rel["draft"] is False and rel["prerelease"] is True
+          assert rel["tag_name"] == "pyb110-6.18.21-r1"
+          names = {a["name"] for a in rel["assets"]}
+          expected = {
+              "kptools-linux", "kpimg-linux", "kpimg.elf", "kptools-android",
+              "kpatch-android", "kpn.zip", "SHA256SUMS", "build-info.txt",
+          }
+          assert names == expected and len(rel["assets"]) == 8
+          for a in sorted(rel["assets"], key=lambda x: x["name"]):
+              local = dist / a["name"]
+              data = local.read_bytes()
+              sha = hashlib.sha256(data).hexdigest()
+              assert a["size"] == len(data)
+              assert a.get("digest") == f"sha256:{sha}", (a["name"], a.get("digest"), sha)
+              print(f"{a['id']}\t{a['name']}\t{a['size']}\t{a['digest']}\t{a['browser_download_url']}")
+          print(f"release_id={rel['id']}\turl={rel['html_url']}")
+          PY
+          rm -rf "${RUNNER_TEMP}/verify-public"
+          mkdir -p "${RUNNER_TEMP}/verify-public"
+          while IFS=$'\t' read -r id name size digest url; do
+            case "${id}" in
+              release_id=*) echo "${id} ${name}"; continue ;;
+            esac
+            out="${RUNNER_TEMP}/verify-public/${name}"
+            curl -fsSL "${url}" -o "${out}"
+            actual_size="$(stat -c '%s' "${out}")"
+            actual_sha="$(sha256sum "${out}" | awk '{print $1}')"
+            local_sha="$(sha256sum "dist/${name}" | awk '{print $1}')"
+            test "${actual_size}" = "${size}"
+            test "${actual_sha}" = "${local_sha}"
+            test "${digest}" = "sha256:${actual_sha}"
+            echo "public download ok: id=${id} name=${name} size=${actual_size} sha256=${actual_sha}"
+          done < "${RUNNER_TEMP}/public-assets.tsv"
+          echo "Release ${RELEASE_TAG} published and verified."
