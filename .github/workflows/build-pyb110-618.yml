@@ -2,6 +2,11 @@ name: Build PYB110 6.18.21 r618
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - pyb110-6.18.21-r1
+    paths:
+      - .github/workflows/build-pyb110-618.yml
 
 permissions:
   contents: read
