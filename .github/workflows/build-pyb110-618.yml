@@ -1,3 +1,4 @@
+# Branch-scoped push trigger: only pushes to pyb110-6.18.21-r1 touching this workflow file.
 name: Build PYB110 6.18.21 r618
 
 on:
